@@ -22,8 +22,8 @@ services:
       # ensure OLLAMA_HOST=0.0.0.0 is set on the host, or run the backend natively without Docker.
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
       - MODEL_NAME=${MODEL_NAME:-qwen2.5:1.5b}
-      - PROJECT_NAME=${PROJECT_NAME:-Project Documentation}
-      - PROJECT_DESCRIPTION=${PROJECT_DESCRIPTION:-Official Project Documentation Assistant}
+      - PROJECT_NAME=${PROJECT_NAME:-BizBot}
+      - PROJECT_DESCRIPTION=${PROJECT_DESCRIPTION:-Your 24/7 Business Assistant}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
     extra_hosts:
       # Allows container to reach your host machine's services

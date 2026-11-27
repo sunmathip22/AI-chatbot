@@ -65,8 +65,8 @@ DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_MODEL_NAME = "qwen2.5:1.5b"
 DEFAULT_EMBEDDING_MODEL_NAME = ""
 DEFAULT_GROQ_FALLBACK_MODEL = ""
-DEFAULT_PROJECT_NAME = "Project Documentation"
-DEFAULT_PROJECT_DESCRIPTION = "Official Project Documentation"
+DEFAULT_PROJECT_NAME = "BizBot"
+DEFAULT_PROJECT_DESCRIPTION = "Your 24/7 Business Assistant"
 
 def get_project_name() -> str:
     return os.getenv("PROJECT_NAME", DEFAULT_PROJECT_NAME).strip() or DEFAULT_PROJECT_NAME
@@ -111,9 +111,15 @@ DEFAULT_CHUNK_OVERLAP = 20
 DEFAULT_NUM_CTX = 1536
 DEFAULT_NUM_PREDICT = 80
 DEFAULT_NUM_PREDICT_LIST = 150
-DEFAULT_TEMPERATURE = 0.2
+DEFAULT_TEMPERATURE = 0.1
+DEFAULT_TOP_P = 0.8
+DEFAULT_REPEAT_PENALTY = 1.1
 DEFAULT_KEEP_ALIVE = "30m"
 DEFAULT_OLLAMA_TIMEOUT = 180
+DEFAULT_HYBRID_VECTOR_WEIGHT = 0.6
+DEFAULT_HYBRID_KEYWORD_WEIGHT = 0.4
+DEFAULT_RERANK_FETCH_N = 6
+DEFAULT_DIRECT_FACT_SCORE_THRESHOLD = 0.55
 
 def get_similarity_threshold() -> float:
     try:
@@ -168,6 +174,42 @@ def get_temperature() -> float:
         return float(os.getenv("TEMPERATURE", str(DEFAULT_TEMPERATURE)))
     except ValueError:
         return DEFAULT_TEMPERATURE
+
+def get_top_p() -> float:
+    try:
+        return float(os.getenv("TOP_P", str(DEFAULT_TOP_P)))
+    except ValueError:
+        return DEFAULT_TOP_P
+
+def get_repeat_penalty() -> float:
+    try:
+        return float(os.getenv("REPEAT_PENALTY", str(DEFAULT_REPEAT_PENALTY)))
+    except ValueError:
+        return DEFAULT_REPEAT_PENALTY
+
+def get_hybrid_vector_weight() -> float:
+    try:
+        return float(os.getenv("HYBRID_VECTOR_WEIGHT", str(DEFAULT_HYBRID_VECTOR_WEIGHT)))
+    except ValueError:
+        return DEFAULT_HYBRID_VECTOR_WEIGHT
+
+def get_hybrid_keyword_weight() -> float:
+    try:
+        return float(os.getenv("HYBRID_KEYWORD_WEIGHT", str(DEFAULT_HYBRID_KEYWORD_WEIGHT)))
+    except ValueError:
+        return DEFAULT_HYBRID_KEYWORD_WEIGHT
+
+def get_rerank_fetch_n() -> int:
+    try:
+        return int(os.getenv("RERANK_FETCH_N", str(DEFAULT_RERANK_FETCH_N)))
+    except ValueError:
+        return DEFAULT_RERANK_FETCH_N
+
+def get_direct_fact_threshold() -> float:
+    try:
+        return float(os.getenv("DIRECT_FACT_SCORE_THRESHOLD", str(DEFAULT_DIRECT_FACT_SCORE_THRESHOLD)))
+    except ValueError:
+        return DEFAULT_DIRECT_FACT_SCORE_THRESHOLD
 
 def get_keep_alive() -> str:
     return os.getenv("KEEP_ALIVE", DEFAULT_KEEP_ALIVE).strip() or DEFAULT_KEEP_ALIVE
@@ -339,30 +381,50 @@ def detect_language_style(text: str, default: str | None = None) -> str:
 # FIX 1: Language Detection in Code (No LLM)
 # ---------------------------------------------------------------------------
 
-TANGLISH_INDICATOR_WORDS = {
-    "enna", "evlo", "evalo", "evvalavu", "irukku", "irukka", "venum", "vendam",
-    "pannunga", "panunga", "solunga", "sollunga", "sollu", "kudunga", "ku", "la",
-    "pathi", "rate", "vilai", "naal", "aagum", "aagudhu", "mudiyuma", "theriyuma",
-    "anuppunga", "vaanga", "eppadi", "epdi", "enga", "neenga", "naan", "unga"
+TANGLISH_INDICATOR_WORDS = THANGLISH_KEYWORDS | {
+    "evlo", "venum", "vendam", "panunga", "solunga", "kudunga", "ku", "la",
+    "rate", "vilai", "vila", "naal", "aagudhu", "mudiyuma", "theriyuma",
+    "anuppunga", "anuppu", "iruka", "kedaikuma", "pannalama", "varuma",
+    "kitta", "kita", "dhan", "thaan", "podhuma", "venduma", "kelunga",
+    "parunga", "thanga", "sollu", "pannu", "irukka", "aaguma"
 }
+
+_SCRIPT_PATTERNS = [
+    ("Tamil", re.compile(r"[\u0B80-\u0BFF]")),
+    ("Hindi", re.compile(r"[\u0900-\u097F]")),
+    ("Malayalam", re.compile(r"[\u0D00-\u0D7F]")),
+    ("Telugu", re.compile(r"[\u0C00-\u0C7F]")),
+    ("Kannada", re.compile(r"[\u0C80-\u0CFF]")),
+    ("Arabic", re.compile(r"[\u0600-\u06FF]")),
+]
 
 def detect_reply_language(text: str) -> str:
     """
-    FIX 1: Rule-based language detection without LLM:
+    Rule-based language detection without LLM:
     - Tamil Unicode characters -> 'Tamil'
-    - Common Tanglish words (whole-word, case-insensitive) -> 'Tanglish'
+    - Other non-Latin scripts (Hindi, Malayalam, Telugu, Kannada, Arabic, etc.) -> script/language name or 'SameLanguage'
+    - Tanglish (Tamil written in English letters) -> 'Tanglish'
     - Otherwise -> 'English'
     """
-    if not text:
+    if not text or not text.strip():
         return "English"
 
-    # 1. Tamil script check (U+0B80 to U+0BFF)
-    if re.search(r"[\u0B80-\u0BFF]", text):
-        return "Tamil"
+    # 1. Script checks (Tamil, Hindi, Malayalam, Telugu, Kannada, Arabic)
+    for lang_name, pattern in _SCRIPT_PATTERNS:
+        if pattern.search(text):
+            return lang_name
 
-    # 2. Tanglish check using whole words
+    # 2. Other non-ASCII alphabetic scripts (e.g., CJK, Cyrillic, Bengali, etc.)
+    for ch in text:
+        if ord(ch) > 127 and ch.isalpha():
+            return "SameLanguage"
+
+    # 3. Tanglish check using whole words or style detector (keywords + suffixes + follow-up memory)
     tokens = set(re.findall(r"\b[a-zA-Z]+\b", text.lower()))
     if tokens & TANGLISH_INDICATOR_WORDS:
+        return "Tanglish"
+
+    if detect_language_style(text) == "thanglish":
         return "Tanglish"
 
     return "English"
@@ -466,6 +528,119 @@ STOPWORDS = {
     "do", "does", "did", "and", "or", "but", "it", "its", "this", "that", "these", "those"
 }
 
+# ---------------------------------------------------------------------------
+# IMPROVEMENT 1: Query Cleanup (fuzzy typo-fix + filler-word drop)
+# ---------------------------------------------------------------------------
+
+# Filler words to drop from the retrieval query (not from the user-visible question)
+_FILLER_WORDS = {
+    "please", "pls", "plz", "kindly", "tell", "me", "give", "show", "need", "want",
+    "know", "about", "can", "you", "do", "have", "what", "which", "how", "when",
+    "where", "is", "are", "the", "a", "an", "my", "our", "your", "their",
+    # Tanglish fillers
+    "sollu", "sollunga", "pannunga", "panunga", "kelunga", "vaanga", "ponga",
+    "konjam", "romba", "ennaku", "enaku", "unga", "neenga", "naan",
+    "enga", "enge", "epdi", "eppadi", "enna", "edhu", "ethu", "idhu", "adhu",
+    "la", "le", "ku", "kku", "oda", "pathi", "paththi",
+}
+
+# Global vocabulary built from indexed chunks (populated at index time and on each search)
+_DOC_VOCABULARY: set[str] = set()
+
+
+def _build_vocabulary(chunks) -> set[str]:
+    """Extract all word tokens from indexed chunks for fuzzy correction."""
+    vocab: set[str] = set()
+    for c in chunks:
+        for tok in re.findall(r"[a-zA-Z0-9]+", (c.text or "").lower()):
+            if len(tok) >= 3:
+                vocab.add(tok)
+    return vocab
+
+
+def _fuzzy_fix_word(word: str, vocab: set[str], cutoff: float = 0.82) -> str:
+    """Return the closest vocabulary word if it is clearly better; else return the original."""
+    if not vocab or len(word) < 4 or word in vocab:
+        return word
+    matches = difflib.get_close_matches(word, vocab, n=1, cutoff=cutoff)
+    return matches[0] if matches else word
+
+
+def cleanup_retrieval_query(raw_query: str) -> str:
+    """
+    Clean the query for retrieval ONLY (the original question is still shown to the model).
+    Steps:
+    1. Lowercase.
+    2. Drop filler words.
+    3. Fuzzy-fix remaining words against the document vocabulary.
+    Returns the cleaned token string.
+    """
+    tokens = re.findall(r"[a-zA-Z0-9\u0B80-\u0BFF]+", raw_query.lower())
+    kept = [t for t in tokens if t not in _FILLER_WORDS and len(t) >= 2]
+    if not kept:
+        kept = tokens  # fall back to all tokens if everything was a filler
+
+    # Fuzzy-fix only Latin words (skip Tamil script tokens)
+    vocab = _DOC_VOCABULARY
+    fixed = []
+    for tok in kept:
+        if re.search(r"[\u0B80-\u0BFF]", tok):
+            fixed.append(tok)
+        else:
+            fixed.append(_fuzzy_fix_word(tok, vocab))
+
+    return " ".join(fixed) if fixed else raw_query.lower()
+
+
+# ---------------------------------------------------------------------------
+# IMPROVEMENT 5: Clarification intent – "how much?" with no item named
+# ---------------------------------------------------------------------------
+
+# Generic price-intent patterns (language-neutral)
+_PRICE_ONLY_PATTERNS = [
+    r"^(how much|evalo|evvalavu|vilai|rate|cost|price)\s*[\?\.\!]?$",
+    r"^(enna price|enna vilai|enna rate|what is the price|what.s the price)\s*[\?\.\!]?$",
+]
+_TIMING_ONLY_PATTERNS = [
+    r"^(timings?|hours?|open|close|neram|thirappu|moodum)\s*[\?\.\!]?$",
+    r"^(what (are|is) (the )?(timings?|hours?))\s*[\?\.\!]?$",
+]
+
+def _is_bare_price_question(query: str) -> bool:
+    q = query.strip().lower()
+    return any(re.match(p, q) for p in _PRICE_ONLY_PATTERNS)
+
+def _is_bare_timing_question(query: str) -> bool:
+    q = query.strip().lower()
+    return any(re.match(p, q) for p in _TIMING_ONLY_PATTERNS)
+
+def get_clarification_question(query: str, lang: str) -> str | None:
+    """
+    If the question is a bare price/timing question with no item name, return a
+    clarifying question in the customer's language. Returns None otherwise.
+    """
+    q = query.strip()
+    # Check if there is any topic (item/noun) besides the price/timing keyword
+    topic_tokens = DocumentStore._extract_topic_tokens(q)
+    if topic_tokens:
+        return None  # has a specific item – no clarification needed
+
+    if _is_bare_price_question(q):
+        if lang == "Tamil":
+            return "எந்த பொருளின் விலை தேவை?"
+        elif lang in ("Tanglish", "thanglish"):
+            return "Edhu pathi price kekkuringa? Item sollunga."
+        return "Which item are you asking about?"
+
+    if _is_bare_timing_question(q):
+        if lang == "Tamil":
+            return "எந்த நேரம் அல்லது சேவை பற்றி கேட்கிறீர்கள்?"
+        elif lang in ("Tanglish", "thanglish"):
+            return "Edhu pathi timing kekkuringa? Konjam specify pannunga."
+        return "Which service or store timing did you want to know?"
+
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Document Storage and Retrieval (ChromaDB compatible + BM25 indexing)
@@ -562,11 +737,15 @@ class DocumentStore:
                         self.last_uploaded_doc = last_doc
                     elif self.file_registry:
                         self.last_uploaded_doc = list(self.file_registry.keys())[-1]
+                # Rebuild vocabulary after loading
+                global _DOC_VOCABULARY
+                _DOC_VOCABULARY = _build_vocabulary(self.chunks)
             except Exception as e:
                 print(f"[Store] Warning: Could not load existing store: {e}")
 
     def save(self):
         try:
+            os.makedirs(CHROMA_PATH, exist_ok=True)
             with open(STORE_FILE, "w", encoding="utf-8") as f:
                 json.dump({
                     "chunks": [c.to_dict() for c in self.chunks],
@@ -595,6 +774,9 @@ class DocumentStore:
         self.chunks.extend(new_chunks)
         self.file_registry[clean_name] = len(new_chunks)
         self.last_uploaded_doc = clean_name
+        # Rebuild vocabulary for fuzzy query correction
+        global _DOC_VOCABULARY
+        _DOC_VOCABULARY = _build_vocabulary(self.chunks)
         self.save()
 
     def clear(self):
@@ -1328,9 +1510,14 @@ def get_active_model(status: dict | None = None) -> tuple[str, bool]:
 def get_language_system_line(lang: str) -> str:
     """Explicit instruction line placed at the top of the system prompt."""
     if lang == "Tanglish":
-        return "Reply ONLY in Tanglish (Tamil spoken language written in English letters). Do NOT reply in English sentences. Keep item names, numbers, and prices unchanged."
+        return (
+            "Reply ONLY in Tanglish (spoken Tamil written in English letters, e.g. 'Aama, indha item irukku. Idhoda price Rs. 150.'). "
+            "Do NOT reply in full English sentences and do NOT use Tamil script. Keep item names, numbers, and prices unchanged."
+        )
     elif lang == "Tamil":
         return "Reply ONLY in Tamil script. Keep item names, numbers, and prices unchanged."
+    elif lang in ("Hindi", "Malayalam", "Telugu", "Kannada", "Arabic", "SameLanguage"):
+        return f"Reply ONLY in {lang if lang != 'SameLanguage' else 'the exact same language and script as the Customer Question'}. Keep item names, numbers, and prices unchanged."
     return "Reply ONLY in English."
 
 
@@ -1441,11 +1628,12 @@ def is_identity_question(query: str) -> bool:
 
 def get_identity_response(lang: str = "english") -> str:
     """Short, direct self-introduction in the customer's language style."""
-    if lang == "tamil":
-        return "நான் ஒரு chatbot assistant. உங்கள் products, price, offers, delivery பற்றி கேளுங்கள், நான் help பண்றேன்."
-    elif lang == "thanglish":
-        return "Naan oru chatbot assistant. Engal products, price, offers, delivery pathi ennaiya kelunga, naan help panren."
-    return "I am a chatbot assistant. I can help you with our products, prices, offers and delivery."
+    norm = (lang or "").lower()
+    if norm == "tamil":
+        return "நான் BizBot, உங்கள் business assistant. எங்கள் products, price, offers, delivery பற்றி கேளுங்கள், நான் help பண்றேன்."
+    elif norm in ("thanglish", "tanglish"):
+        return "Naan BizBot, ungal business assistant. Engal products, price, offers, delivery pathi kelunga, naan help panren."
+    return "I am BizBot, your business assistant. I can help you with our products, prices, offers and delivery."
 
 
 # ---------------------------------------------------------------------------
@@ -1488,7 +1676,9 @@ def get_greeting_reply(query: str) -> str | None:
     # 2. Tanglish / Tamil greeting (vanakkam, vanakam, வணக்கம், etc.)
     m_tamil = re.match(r'^(vanak+a+m|வணக்கம்|காலை\s+வணக்கம்|மாலை\s+வணக்கம்)' + suffix, clean)
     if m_tamil:
-        return "Vanakkam! Enna help venum?"
+        if re.search(r"[\u0B80-\u0BFF]", query):
+            return "வணக்கம்! நான் BizBot. உங்களுக்கு எப்படி உதவ முடியும்?"
+        return "Vanakkam! Naan BizBot. Enna help venum?"
 
     # 3. English greeting (hi, hii, hiii, hello, helloo, hey, heyy, hai, haii, hlo, hola)
     m_eng = re.match(r'^(h+i+|h+e+l+l*o+|h+e+y+|h+a+i+|h+l+o+|h+o+l+a+)' + suffix, clean)
@@ -1496,7 +1686,7 @@ def get_greeting_reply(query: str) -> str | None:
         biz_name = os.getenv("BUSINESS_NAME", "").strip()
         if biz_name:
             return f"Hello! Welcome to {biz_name}. How can I help you?"
-        return "Hello! How can I help you?"
+        return "Hello! I'm BizBot. How can I help you?"
 
     return None
 
@@ -1613,10 +1803,10 @@ def classify_smalltalk(query: str) -> tuple[bool, str | None, str | None]:
     ]
     if any(re.search(p, q_norm) for p in greeting_patterns):
         if lang == "tamil":
-            return True, "வணக்கம்! நான் உங்கள் chatbot assistant. உங்களுக்கு எப்படி உதவ முடியும்?", "greeting"
+            return True, "வணக்கம்! நான் BizBot. உங்களுக்கு எப்படி உதவ முடியும்?", "greeting"
         elif lang == "thanglish" or "vanakkam" in q_norm:
-            return True, "Vanakkam! I'm your chatbot assistant. How can I help you?", "greeting"
-        return True, "Hello! I'm your chatbot assistant. How can I help you?", "greeting"
+            return True, "Vanakkam! Naan BizBot. Enna help venum?", "greeting"
+        return True, "Hello! I'm BizBot. How can I help you?", "greeting"
 
     return False, None, None
 
@@ -1654,8 +1844,8 @@ def is_about_question(query: str) -> bool:
 def get_greeting_response(lang: str = "english") -> str:
     """Fixed greeting response under 100ms."""
     if lang in ("tamil", "thanglish"):
-        return get_greeting_reply("vanakkam") or "Vanakkam! Enna help venum?"
-    return get_greeting_reply("hi") or "Hello! How can I help you?"
+        return get_greeting_reply("vanakkam") or "Vanakkam! Naan BizBot. Enna help venum?"
+    return get_greeting_reply("hi") or "Hello! I'm BizBot. How can I help you?"
 
 # ---------------------------------------------------------------------------
 # CHANGE 2: Business Intent Detection (Price, Stock, Policy, Delivery, etc.)
@@ -1697,11 +1887,12 @@ def get_retrieval_error_response(lang: str = "english") -> str:
     Polite response when document retrieval itself fails.
     Meets Requirement 2: Do not pretend checked, explain error and suggest retry.
     """
-    if lang == "tamil":
-        return "ஒரு retrieval பிழை காரணமாக project documentation-ஐ அணுக முடியவில்லை. தயவுசெய்து மீண்டும் முயற்சிக்கவும்."
-    elif lang == "thanglish":
-        return "Retrieval error kaaranamaaga project documentation-a access panna mudiyala. Dayavu seidhu marupadiyum try pannunga."
-    return "The project documentation could not be accessed due to a retrieval error. Please retry your query."
+    norm = lang.lower()
+    if norm == "tamil":
+        return "ஒரு retrieval பிழை காரணமாக தகவல்களை அணுக முடியவில்லை. தயவுசெய்து மீண்டும் முயற்சிக்கவும்."
+    elif norm in ("tanglish", "thanglish"):
+        return "Retrieval error kaaranamaaga documents-a access panna mudiyala. Dayavu seidhu marupadiyum try pannunga."
+    return "The documents could not be accessed due to a retrieval error. Please retry your query."
 
 
 def clean_model_output(text: str, target_lang: str) -> str:
@@ -1963,25 +2154,29 @@ def ensure_tanglish_reply(answer: str, detected_lang: str) -> tuple[str, bool]:
     """
     FIX 3: Two-step fallback for reliability (only when Tanglish is detected).
     Step 1: Generated normally from context.
-    Step 2: If answer is fully English, make a second short model call to rewrite into Tanglish.
+    Step 2: If answer is fully English or contains Tamil Unicode script, make a second short model call to rewrite into Tanglish.
     Controlled by LANGUAGE_RETRY in .env.
     """
     if detected_lang != "Tanglish" or not is_language_retry_enabled() or not answer:
         return answer, False
 
-    if not is_fully_english_reply(answer):
+    has_tamil_script = bool(re.search(r"[\u0B80-\u0BFF]", answer))
+    if not has_tamil_script and not is_fully_english_reply(answer):
         return answer, False
 
-    # Step 2 Rewrite call
+    # Step 2 Rewrite call with clear few-shot examples for small models
     rewrite_prompt = (
-        f"Rewrite this reply in Tanglish (Tamil spoken language in English letters). "
-        f"Keep numbers, prices and product names exactly the same. "
-        f"Reply only with the rewritten text: {answer}"
+        "Convert this reply into natural Tanglish (spoken Tamil written in English letters). "
+        "Keep all product names, numbers, and prices exactly the same.\n"
+        "Example 1:\nEnglish: Yes, Ashwagandha Powder is available for Rs. 250.\n"
+        "Tanglish: Aama, Ashwagandha Powder irukku. Idhoda price Rs. 250.\n"
+        "Example 2:\nEnglish: Our shop is open from 9 AM to 9 PM.\n"
+        "Tanglish: Enga kadai kaalaila 9 AM lerndhu raathiri 9 PM varaikkum open-la irukkum.\n\n"
+        f"Now convert this reply:\n{answer}\n\nTanglish:"
     )
     rewrite_sys = (
-        "Translate English to Tanglish (Tamil spoken language in English letters). "
-        "Keep product names, numbers and prices exactly the same. "
-        "Output only the rewritten text."
+        "You convert text into natural Tanglish (Tamil spoken language written ONLY in English letters, never Tamil script). "
+        "Keep product names, numbers, and prices exactly the same. Output ONLY the Tanglish text."
     )
     rewritten, _ = _invoke_ollama(rewrite_prompt, system=rewrite_sys)
     if rewritten and rewritten.strip():
@@ -2368,10 +2563,13 @@ def build_conversational_prompt(question: str, lang: str, history: list[dict] | 
         trailing_instruction = (
             "Write the answer in Tanglish: Tamil spoken language written in English letters "
             "(for example: 'Aama, irukku', 'Sollunga, enna help venum?'). "
-            "Do NOT write in English sentences. Answer helpfully and concisely."
+            "Do NOT write in English sentences and do NOT use Tamil script. Answer helpfully and concisely."
         )
     elif reply_lang == "Tamil":
-        trailing_instruction = "Answer helpfully and concisely in Tamil script."
+        trailing_instruction = "Answer helpfully and concisely ONLY in Tamil script."
+    elif reply_lang in ("Hindi", "Malayalam", "Telugu", "Kannada", "Arabic", "SameLanguage"):
+        target_desc = reply_lang if reply_lang != "SameLanguage" else "the exact same language and script as the Customer Question"
+        trailing_instruction = f"Answer helpfully and concisely ONLY in {target_desc}. Do NOT switch to English."
     else:
         trailing_instruction = "Answer in English."
 
@@ -2781,6 +2979,8 @@ def stream_ask_question(
 
                 full_ans = clean_model_output("".join(accumulated).strip(), lang)
                 if full_ans:
+                    full_ans, retried = ensure_tanglish_reply(full_ans, detected_lang)
+                    print(f"[LANGUAGE] Overview Query: '{_safe_log_str(q)}' | Detected: {detected_lang} | Step 2 Retry: {retried}", flush=True)
                     full_ans = postcheck_overview_reply(full_ans, detected_lang)
                     route_tag = "overview"
                     res = {"answer": full_ans, "sources": sources, "mode": "rag", "escalate": False}
@@ -2859,6 +3059,8 @@ def stream_ask_question(
 
             full_ans = clean_model_output("".join(accumulated).strip(), lang)
             if full_ans:
+                full_ans, retried = ensure_tanglish_reply(full_ans, detected_lang)
+                print(f"[LANGUAGE] Stream RAG Query: '{_safe_log_str(q)}' | Detected: {detected_lang} | Step 2 Retry: {retried}", flush=True)
                 ok_num, bad_nums = check_number_groundedness(full_ans, context_text)
                 route_tag = "rag-answer"
                 if not ok_num:
@@ -2916,6 +3118,7 @@ def stream_ask_question(
         conv_sys = get_slm_conversational_prompt(detected_lang)
 
         has_streamed = False
+        buffer_for_lang_check = (detected_lang == "Tanglish")
         accumulated = []
         t_gen_start = time.perf_counter()
         t_first_token = None
@@ -2926,14 +3129,20 @@ def stream_ask_question(
                     t_first_token = time.perf_counter() - t_gen_start
                 has_streamed = True
                 accumulated.append(token)
-                yield f"data: {json.dumps({'token': token})}\n\n"
+                if not buffer_for_lang_check:
+                    yield f"data: {json.dumps({'token': token})}\n\n"
         except Exception as e:
             stream_err = e
             print(f"[Ollama Stream Error] Direct stream error: {e}", flush=True)
             traceback.print_exc()
 
         if has_streamed:
-            full_ans = "".join(accumulated).strip()
+            full_ans = clean_model_output("".join(accumulated).strip(), lang)
+            if buffer_for_lang_check:
+                full_ans, retried = ensure_tanglish_reply(full_ans, detected_lang)
+                full_ans = clean_model_output(full_ans, lang)
+                print(f"[LANGUAGE] Stream Direct Query: '{_safe_log_str(q)}' | Detected: {detected_lang} | Step 2 Retry: {retried}", flush=True)
+                yield f"data: {json.dumps({'token': full_ans})}\n\n"
             res = {"answer": full_ans, "sources": [], "mode": "direct", "escalate": False}
             set_cached_response(q, {**res, "route": "rag-answer"}, doc_key=doc_key)
             add_conversation_turn(q, full_ans, lang)
