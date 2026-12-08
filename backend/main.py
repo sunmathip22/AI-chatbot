@@ -18,7 +18,8 @@ from rag import (
     clear_all_documents, get_system_status, get_project_name,
     get_model_type, UPLOADS_PATH, remove_document, list_documents,
     warmup_models, is_business_question, detect_reply_language,
-    get_greeting_reply, classify_smalltalk, is_identity_question
+    get_greeting_reply, classify_smalltalk, is_identity_question,
+    resolve_active_document, _store
 )
 
 
@@ -68,6 +69,7 @@ def health_check():
         "model_configured": sys_status.get("model_configured") or "none",
         "embedding_model": sys_status.get("embedding_model") or "none",
         "chunks_indexed": sys_status.get("chunks_indexed", 0),
+        "chromadb_chunks": sys_status.get("chromadb_chunks", 0),
         "ollama_status": "online" if sys_status.get("ollama_online") else "offline",
         "ollama_online": sys_status.get("ollama_online", False),
         "documents": sys_status.get("files", []),
@@ -119,11 +121,16 @@ async def upload_document(
 
     try:
         chunks = process_document(file_path, replace_existing=not keep_existing)
+        verified_ok, verified_cnt = _store.verify_document_indexed(safe_name)
+        if chunks <= 0 or not verified_ok or verified_cnt <= 0:
+            raise RuntimeError(f"Document '{safe_name}' was not found in ChromaDB after indexing.")
         docs = list_documents()
-        print(f"[Upload] Active indexed documents: {[d['filename'] for d in docs]}", flush=True)
+        print(f"[Upload] Active indexed documents: {[d['filename'] for d in docs]} (ChromaDB verified: {verified_cnt})", flush=True)
         return {
             "message": f"Successfully processed '{safe_name}'",
             "chunks_created": chunks,
+            "chromadb_chunks": verified_cnt,
+            "verified_in_chromadb": True,
             "filename": safe_name,
             "documents": docs,
             "status": "ready"
@@ -176,26 +183,28 @@ def chat(request: ChatRequest):
 
         q = request.question.strip()
         selected_doc = (request.selected_doc or "").strip() or None
+        resolved_doc = resolve_active_document(selected_doc)
 
-        if not selected_doc:
+        if not resolved_doc:
             is_greeting_or_smalltalk = bool(
                 get_greeting_reply(q) or classify_smalltalk(q)[0] or is_identity_question(q)
             )
             if not is_greeting_or_smalltalk and is_business_question(q):
-                lang = detect_reply_language(q)
-                prompt_msg = (
-                    "Document upload pannunga, adhula irundhu answer pannuren."
-                    if lang == "Tanglish"
-                    else "Please upload a document so I can answer from it."
-                )
+                lang = detect_reply_language(q, history=request.history)
+                if lang == "Tanglish":
+                    prompt_msg = "Document upload pannunga, adhula irundhu answer pannuren."
+                elif lang == "Tamil":
+                    prompt_msg = "தயவுசெய்து document-ஐ upload செய்யுங்கள், அதிலிருந்து பதில் சொல்கிறேன்."
+                else:
+                    prompt_msg = "Please upload a document so I can answer from it."
                 if request.stream:
                     def prompt_upload_stream():
-                        yield f"data: {json.dumps({'token': prompt_msg})}\n\n"
-                        yield f"data: {json.dumps({'done': True, 'sources': [], 'mode': 'direct', 'escalate': False})}\n\n"
+                        yield f"data: {json.dumps({'token': prompt_msg}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'done': True, 'sources': [], 'mode': 'direct', 'escalate': False}, ensure_ascii=False)}\n\n"
 
                     return StreamingResponse(
                         prompt_upload_stream(),
-                        media_type="text/event-stream"
+                        media_type="text/event-stream; charset=utf-8"
                     )
                 return ChatResponse(
                     answer=prompt_msg,
@@ -206,7 +215,7 @@ def chat(request: ChatRequest):
                     escalate=False,
                 )
 
-        effective_mode = request.mode if selected_doc else "direct"
+        effective_mode = request.mode if resolved_doc else "direct"
 
         if request.stream:
             def safe_event_stream():
@@ -216,25 +225,25 @@ def chat(request: ChatRequest):
                         request.question,
                         history=request.history,
                         mode=effective_mode,
-                        selected_doc=selected_doc
+                        selected_doc=resolved_doc
                     ):
                         yield chunk
                 except Exception as stream_exc:
                     print(f"[Chat Stream Error] {stream_exc}", flush=True)
                     traceback.print_exc()
-                    yield f"data: {_json.dumps({'token': 'Sorry, a temporary error occurred. Please try again.'})}\n\n"
-                    yield f"data: {_json.dumps({'done': True, 'sources': [], 'mode': 'direct', 'escalate': False})}\n\n"
+                    yield f"data: {_json.dumps({'token': 'Sorry, a temporary error occurred. Please try again.'}, ensure_ascii=False)}\n\n"
+                    yield f"data: {_json.dumps({'done': True, 'sources': [], 'mode': 'direct', 'escalate': False}, ensure_ascii=False)}\n\n"
 
             return StreamingResponse(
                 safe_event_stream(),
-                media_type="text/event-stream"
+                media_type="text/event-stream; charset=utf-8"
             )
 
         result = ask_question(
             request.question,
             history=request.history,
             mode=effective_mode,
-            selected_doc=selected_doc
+            selected_doc=resolved_doc
         )
         result["project_name"] = result.get("project_name", get_project_name())
         result["model_type"] = result.get("model_type", get_model_type())

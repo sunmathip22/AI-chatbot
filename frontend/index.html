@@ -866,6 +866,22 @@
           if (welcomeTitle) welcomeTitle.textContent = data.project_name;
           document.title = `${data.project_name} · SLM`;
         }
+
+        if (!attachBtn.classList.contains("uploading") && Array.isArray(data.files)) {
+          const hasFailed = Object.values(docStates).includes("failed");
+          if (!hasFailed) {
+            const serverDocs = data.files.filter(f => f && f.filename && f.chunks > 0).map(f => f.filename);
+            if (serverDocs.length > 0 && activeDocuments.length === 0) {
+              activeDocuments = [serverDocs[serverDocs.length - 1]];
+              docStates = { [activeDocuments[0]]: "ready" };
+              renderActiveDocs();
+            } else if (serverDocs.length === 0 && activeDocuments.length > 0) {
+              activeDocuments = [];
+              docStates = {};
+              renderActiveDocs();
+            }
+          }
+        }
       } else {
         statusDot.classList.add("offline");
         statusText.textContent = "Offline";
@@ -931,16 +947,17 @@
       });
       const data = await res.json();
 
-      if (res.ok) {
+      if (res.ok && data.status === "ready" && data.chunks_created > 0 && data.verified_in_chromadb !== false) {
         const uploadedName = data.filename || file.name;
         activeDocuments = [uploadedName];
         docStates = { [uploadedName]: "ready" };
+        conversationHistory = [];
         renderActiveDocs();
-        showToast(`✅ Document received. You can ask me anything about it. (${uploadedName})`, 4000);
+        showToast(`✅ Indexed ${data.chunks_created} chunks in ChromaDB (${uploadedName})`, 4000);
       } else {
         docStates[file.name] = "failed";
         renderActiveDocs();
-        const detail = data.detail || "Unknown error";
+        const detail = data.detail || data.message || "Document indexing failed";
         showToast(`❌ ${file.name}: ${detail}`, 8000);
         appendMessage("assistant",
           `⚠️ Could not process **${file.name}**: ${detail}`,
@@ -1155,7 +1172,7 @@
           question: text,
           stream: true,
           history: conversationHistory.slice(-6),
-          selected_doc: activeDocuments.length === 1 ? activeDocuments[0] : null
+          selected_doc: activeDocuments.length >= 1 ? activeDocuments[activeDocuments.length - 1] : null
         }),
         signal: controller.signal
       });
@@ -1180,9 +1197,12 @@
 
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            buffer += decoder.decode();
+            break;
+          }
 
-          buffer += decoder.decode(value, { stream: true });
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
           const lines = buffer.split("\n\n");
           buffer = lines.pop(); // keep partial trailing line
 
@@ -1202,6 +1222,17 @@
                   assistantBubble = created.bubble;
                 }
                 accumulatedText += data.token;
+                assistantBubble.innerHTML = formatMarkdown(accumulatedText);
+                scrollToBottom();
+              }
+              if (data.replace !== undefined) {
+                if (!assistantBubble) {
+                  removeLoadingIndicator();
+                  const created = createAssistantBubble();
+                  assistantRow = created.row;
+                  assistantBubble = created.bubble;
+                }
+                accumulatedText = data.replace;
                 assistantBubble.innerHTML = formatMarkdown(accumulatedText);
                 scrollToBottom();
               }
