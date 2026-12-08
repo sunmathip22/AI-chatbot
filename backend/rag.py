@@ -65,8 +65,8 @@ DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_MODEL_NAME = "qwen2.5:1.5b"
 DEFAULT_EMBEDDING_MODEL_NAME = "embeddinggemma-2"
 DEFAULT_GROQ_FALLBACK_MODEL = ""
-DEFAULT_PROJECT_NAME = "Project Documentation"
-DEFAULT_PROJECT_DESCRIPTION = "Official Project Documentation"
+DEFAULT_PROJECT_NAME = "BizBot"
+DEFAULT_PROJECT_DESCRIPTION = "Your 24/7 Business Assistant"
 
 def get_project_name() -> str:
     return os.getenv("PROJECT_NAME", DEFAULT_PROJECT_NAME).strip() or DEFAULT_PROJECT_NAME
@@ -115,6 +115,10 @@ DEFAULT_NUM_PREDICT_LIST = 180
 DEFAULT_TEMPERATURE = 0.2
 DEFAULT_KEEP_ALIVE = "30m"
 DEFAULT_OLLAMA_TIMEOUT = 180
+DEFAULT_HYBRID_VECTOR_WEIGHT = 0.6
+DEFAULT_HYBRID_KEYWORD_WEIGHT = 0.4
+DEFAULT_RERANK_FETCH_N = 6
+DEFAULT_DIRECT_FACT_SCORE_THRESHOLD = 0.55
 
 # Internal development performance diagnostics (never exposed to normal chat UI)
 _last_perf_metrics: dict[str, float | int] = {
@@ -180,6 +184,42 @@ def get_temperature() -> float:
         return float(os.getenv("TEMPERATURE", str(DEFAULT_TEMPERATURE)))
     except ValueError:
         return DEFAULT_TEMPERATURE
+
+def get_top_p() -> float:
+    try:
+        return float(os.getenv("TOP_P", str(DEFAULT_TOP_P)))
+    except ValueError:
+        return DEFAULT_TOP_P
+
+def get_repeat_penalty() -> float:
+    try:
+        return float(os.getenv("REPEAT_PENALTY", str(DEFAULT_REPEAT_PENALTY)))
+    except ValueError:
+        return DEFAULT_REPEAT_PENALTY
+
+def get_hybrid_vector_weight() -> float:
+    try:
+        return float(os.getenv("HYBRID_VECTOR_WEIGHT", str(DEFAULT_HYBRID_VECTOR_WEIGHT)))
+    except ValueError:
+        return DEFAULT_HYBRID_VECTOR_WEIGHT
+
+def get_hybrid_keyword_weight() -> float:
+    try:
+        return float(os.getenv("HYBRID_KEYWORD_WEIGHT", str(DEFAULT_HYBRID_KEYWORD_WEIGHT)))
+    except ValueError:
+        return DEFAULT_HYBRID_KEYWORD_WEIGHT
+
+def get_rerank_fetch_n() -> int:
+    try:
+        return int(os.getenv("RERANK_FETCH_N", str(DEFAULT_RERANK_FETCH_N)))
+    except ValueError:
+        return DEFAULT_RERANK_FETCH_N
+
+def get_direct_fact_threshold() -> float:
+    try:
+        return float(os.getenv("DIRECT_FACT_SCORE_THRESHOLD", str(DEFAULT_DIRECT_FACT_SCORE_THRESHOLD)))
+    except ValueError:
+        return DEFAULT_DIRECT_FACT_SCORE_THRESHOLD
 
 def get_keep_alive() -> str:
     return os.getenv("KEEP_ALIVE", DEFAULT_KEEP_ALIVE).strip() or DEFAULT_KEEP_ALIVE
@@ -726,6 +766,119 @@ STOPWORDS = {
     "do", "does", "did", "and", "or", "but", "it", "its", "this", "that", "these", "those"
 }
 
+# ---------------------------------------------------------------------------
+# IMPROVEMENT 1: Query Cleanup (fuzzy typo-fix + filler-word drop)
+# ---------------------------------------------------------------------------
+
+# Filler words to drop from the retrieval query (not from the user-visible question)
+_FILLER_WORDS = {
+    "please", "pls", "plz", "kindly", "tell", "me", "give", "show", "need", "want",
+    "know", "about", "can", "you", "do", "have", "what", "which", "how", "when",
+    "where", "is", "are", "the", "a", "an", "my", "our", "your", "their",
+    # Tanglish fillers
+    "sollu", "sollunga", "pannunga", "panunga", "kelunga", "vaanga", "ponga",
+    "konjam", "romba", "ennaku", "enaku", "unga", "neenga", "naan",
+    "enga", "enge", "epdi", "eppadi", "enna", "edhu", "ethu", "idhu", "adhu",
+    "la", "le", "ku", "kku", "oda", "pathi", "paththi",
+}
+
+# Global vocabulary built from indexed chunks (populated at index time and on each search)
+_DOC_VOCABULARY: set[str] = set()
+
+
+def _build_vocabulary(chunks) -> set[str]:
+    """Extract all word tokens from indexed chunks for fuzzy correction."""
+    vocab: set[str] = set()
+    for c in chunks:
+        for tok in re.findall(r"[a-zA-Z0-9]+", (c.text or "").lower()):
+            if len(tok) >= 3:
+                vocab.add(tok)
+    return vocab
+
+
+def _fuzzy_fix_word(word: str, vocab: set[str], cutoff: float = 0.82) -> str:
+    """Return the closest vocabulary word if it is clearly better; else return the original."""
+    if not vocab or len(word) < 4 or word in vocab:
+        return word
+    matches = difflib.get_close_matches(word, vocab, n=1, cutoff=cutoff)
+    return matches[0] if matches else word
+
+
+def cleanup_retrieval_query(raw_query: str) -> str:
+    """
+    Clean the query for retrieval ONLY (the original question is still shown to the model).
+    Steps:
+    1. Lowercase.
+    2. Drop filler words.
+    3. Fuzzy-fix remaining words against the document vocabulary.
+    Returns the cleaned token string.
+    """
+    tokens = re.findall(r"[a-zA-Z0-9\u0B80-\u0BFF]+", raw_query.lower())
+    kept = [t for t in tokens if t not in _FILLER_WORDS and len(t) >= 2]
+    if not kept:
+        kept = tokens  # fall back to all tokens if everything was a filler
+
+    # Fuzzy-fix only Latin words (skip Tamil script tokens)
+    vocab = _DOC_VOCABULARY
+    fixed = []
+    for tok in kept:
+        if re.search(r"[\u0B80-\u0BFF]", tok):
+            fixed.append(tok)
+        else:
+            fixed.append(_fuzzy_fix_word(tok, vocab))
+
+    return " ".join(fixed) if fixed else raw_query.lower()
+
+
+# ---------------------------------------------------------------------------
+# IMPROVEMENT 5: Clarification intent – "how much?" with no item named
+# ---------------------------------------------------------------------------
+
+# Generic price-intent patterns (language-neutral)
+_PRICE_ONLY_PATTERNS = [
+    r"^(how much|evalo|evvalavu|vilai|rate|cost|price)\s*[\?\.\!]?$",
+    r"^(enna price|enna vilai|enna rate|what is the price|what.s the price)\s*[\?\.\!]?$",
+]
+_TIMING_ONLY_PATTERNS = [
+    r"^(timings?|hours?|open|close|neram|thirappu|moodum)\s*[\?\.\!]?$",
+    r"^(what (are|is) (the )?(timings?|hours?))\s*[\?\.\!]?$",
+]
+
+def _is_bare_price_question(query: str) -> bool:
+    q = query.strip().lower()
+    return any(re.match(p, q) for p in _PRICE_ONLY_PATTERNS)
+
+def _is_bare_timing_question(query: str) -> bool:
+    q = query.strip().lower()
+    return any(re.match(p, q) for p in _TIMING_ONLY_PATTERNS)
+
+def get_clarification_question(query: str, lang: str) -> str | None:
+    """
+    If the question is a bare price/timing question with no item name, return a
+    clarifying question in the customer's language. Returns None otherwise.
+    """
+    q = query.strip()
+    # Check if there is any topic (item/noun) besides the price/timing keyword
+    topic_tokens = DocumentStore._extract_topic_tokens(q)
+    if topic_tokens:
+        return None  # has a specific item – no clarification needed
+
+    if _is_bare_price_question(q):
+        if lang == "Tamil":
+            return "எந்த பொருளின் விலை தேவை?"
+        elif lang in ("Tanglish", "thanglish"):
+            return "Edhu pathi price kekkuringa? Item sollunga."
+        return "Which item are you asking about?"
+
+    if _is_bare_timing_question(q):
+        if lang == "Tamil":
+            return "எந்த நேரம் அல்லது சேவை பற்றி கேட்கிறீர்கள்?"
+        elif lang in ("Tanglish", "thanglish"):
+            return "Edhu pathi timing kekkuringa? Konjam specify pannunga."
+        return "Which service or store timing did you want to know?"
+
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Document Storage and Retrieval (ChromaDB compatible + BM25 indexing)
@@ -822,6 +975,9 @@ class DocumentStore:
                         self.last_uploaded_doc = last_doc
                     elif self.file_registry:
                         self.last_uploaded_doc = list(self.file_registry.keys())[-1]
+                # Rebuild vocabulary after loading
+                global _DOC_VOCABULARY
+                _DOC_VOCABULARY = _build_vocabulary(self.chunks)
             except Exception as e:
                 print(f"[Store] Warning: Could not load existing store: {e}")
 
@@ -857,6 +1013,7 @@ class DocumentStore:
 
     def save(self):
         try:
+            os.makedirs(CHROMA_PATH, exist_ok=True)
             with open(STORE_FILE, "w", encoding="utf-8") as f:
                 json.dump({
                     "chunks": [c.to_dict() for c in self.chunks],
@@ -970,6 +1127,9 @@ class DocumentStore:
         self.chunks.extend(new_chunks)
         self.file_registry[clean_name] = len(new_chunks)
         self.last_uploaded_doc = clean_name
+        # Rebuild vocabulary for fuzzy query correction
+        global _DOC_VOCABULARY
+        _DOC_VOCABULARY = _build_vocabulary(self.chunks)
         self.save()
 
     def clear(self):
@@ -1992,11 +2152,12 @@ def is_identity_question(query: str) -> bool:
 
 def get_identity_response(lang: str = "english") -> str:
     """Short, direct self-introduction in the customer's language style."""
-    if lang == "tamil":
-        return "நான் ஒரு chatbot assistant. உங்கள் products, price, offers, delivery பற்றி கேளுங்கள், நான் help பண்றேன்."
-    elif lang == "thanglish":
-        return "Naan oru chatbot assistant. Engal products, price, offers, delivery pathi ennaiya kelunga, naan help panren."
-    return "I am a chatbot assistant. I can help you with our products, prices, offers and delivery."
+    norm = (lang or "").lower()
+    if norm == "tamil":
+        return "நான் BizBot, உங்கள் business assistant. எங்கள் products, price, offers, delivery பற்றி கேளுங்கள், நான் help பண்றேன்."
+    elif norm in ("thanglish", "tanglish"):
+        return "Naan BizBot, ungal business assistant. Engal products, price, offers, delivery pathi kelunga, naan help panren."
+    return "I am BizBot, your business assistant. I can help you with our products, prices, offers and delivery."
 
 
 # ---------------------------------------------------------------------------
@@ -2039,7 +2200,9 @@ def get_greeting_reply(query: str) -> str | None:
     # 2. Tanglish / Tamil greeting (vanakkam, vanakam, வணக்கம், etc.)
     m_tamil = re.match(r'^(vanak+a+m|வணக்கம்|காலை\s+வணக்கம்|மாலை\s+வணக்கம்)' + suffix, clean)
     if m_tamil:
-        return "Vanakkam! Enna help venum?"
+        if re.search(r"[\u0B80-\u0BFF]", query):
+            return "வணக்கம்! நான் BizBot. உங்களுக்கு எப்படி உதவ முடியும்?"
+        return "Vanakkam! Naan BizBot. Enna help venum?"
 
     # 3. English greeting (hi, hii, hiii, hello, helloo, hey, heyy, hai, haii, hlo, hola)
     m_eng = re.match(r'^(h+i+|h+e+l+l*o+|h+e+y+|h+a+i+|h+l+o+|h+o+l+a+)' + suffix, clean)
@@ -2047,7 +2210,7 @@ def get_greeting_reply(query: str) -> str | None:
         biz_name = os.getenv("BUSINESS_NAME", "").strip()
         if biz_name:
             return f"Hello! Welcome to {biz_name}. How can I help you?"
-        return "Hello! How can I help you?"
+        return "Hello! I'm BizBot. How can I help you?"
 
     return None
 
@@ -2164,10 +2327,10 @@ def classify_smalltalk(query: str) -> tuple[bool, str | None, str | None]:
     ]
     if any(re.search(p, q_norm) for p in greeting_patterns):
         if lang == "tamil":
-            return True, "வணக்கம்! நான் உங்கள் chatbot assistant. உங்களுக்கு எப்படி உதவ முடியும்?", "greeting"
+            return True, "வணக்கம்! நான் BizBot. உங்களுக்கு எப்படி உதவ முடியும்?", "greeting"
         elif lang == "thanglish" or "vanakkam" in q_norm:
-            return True, "Vanakkam! I'm your chatbot assistant. How can I help you?", "greeting"
-        return True, "Hello! I'm your chatbot assistant. How can I help you?", "greeting"
+            return True, "Vanakkam! Naan BizBot. Enna help venum?", "greeting"
+        return True, "Hello! I'm BizBot. How can I help you?", "greeting"
 
     return False, None, None
 
@@ -2205,8 +2368,8 @@ def is_about_question(query: str) -> bool:
 def get_greeting_response(lang: str = "english") -> str:
     """Fixed greeting response under 100ms."""
     if lang in ("tamil", "thanglish"):
-        return get_greeting_reply("vanakkam") or "Vanakkam! Enna help venum?"
-    return get_greeting_reply("hi") or "Hello! How can I help you?"
+        return get_greeting_reply("vanakkam") or "Vanakkam! Naan BizBot. Enna help venum?"
+    return get_greeting_reply("hi") or "Hello! I'm BizBot. How can I help you?"
 
 # ---------------------------------------------------------------------------
 # CHANGE 2: Business Intent Detection (Price, Stock, Policy, Delivery, etc.)
@@ -2529,10 +2692,11 @@ def ensure_tanglish_reply(answer: str, detected_lang: str) -> tuple[str, bool]:
     if (detected_lang or "").lower() not in ("tanglish", "thanglish") or not is_language_retry_enabled() or not answer:
         return answer, False
 
-    if not is_fully_english_reply(answer):
+    has_tamil_script = bool(re.search(r"[\u0B80-\u0BFF]", answer))
+    if not has_tamil_script and not is_fully_english_reply(answer):
         return answer, False
 
-    # Step 2 Rewrite call
+    # Step 2 Rewrite call with clear few-shot examples for small models
     rewrite_prompt = (
         "Rewrite this reply into natural conversational Tanglish (spoken Tamil written using English letters ONLY, NO Tamil script). "
         "Keep product names, ingredients, numbers, and prices unchanged. "
@@ -3418,6 +3582,8 @@ def stream_ask_question(
                 full_ans, _ = ensure_tanglish_reply(raw_ans, detected_lang)
                 full_ans = clean_model_output(full_ans, detected_lang)
                 if full_ans:
+                    full_ans, retried = ensure_tanglish_reply(full_ans, detected_lang)
+                    print(f"[LANGUAGE] Overview Query: '{_safe_log_str(q)}' | Detected: {detected_lang} | Step 2 Retry: {retried}", flush=True)
                     full_ans = postcheck_overview_reply(full_ans, detected_lang)
                     if full_ans != raw_ans:
                         yield f"data: {json.dumps({'replace': full_ans}, ensure_ascii=False)}\n\n"
@@ -3502,6 +3668,8 @@ def stream_ask_question(
             print(f"[LANGUAGE] Query: '{_safe_log_str(q)}' | Detected: {detected_lang} | Step 2 Retry: {retried}", flush=True)
 
             if full_ans:
+                full_ans, retried = ensure_tanglish_reply(full_ans, detected_lang)
+                print(f"[LANGUAGE] Stream RAG Query: '{_safe_log_str(q)}' | Detected: {detected_lang} | Step 2 Retry: {retried}", flush=True)
                 ok_num, bad_nums = check_number_groundedness(full_ans, context_text)
                 route_tag = "rag-answer"
                 out_sources = sources
@@ -3562,6 +3730,7 @@ def stream_ask_question(
         conv_sys = get_slm_conversational_prompt(detected_lang)
 
         has_streamed = False
+        buffer_for_lang_check = (detected_lang == "Tanglish")
         accumulated = []
         t_gen_start = time.perf_counter()
         t_first_token = None

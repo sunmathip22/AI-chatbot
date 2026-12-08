@@ -1,5 +1,5 @@
-RAG//TERMINAL — SETUP GUIDE
-============================
+BizBot — SETUP GUIDE
+====================
 
 
 REQUIREMENTS

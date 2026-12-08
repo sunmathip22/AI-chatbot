@@ -1,4 +1,4 @@
-# Project Documentation SLM Chatbot
+# BizBot
 
 > A fully local, private Small Language Model (SLM) chatbot specialized for project documentation with document upload and RAG. No API keys required. Runs entirely on your machine.
 

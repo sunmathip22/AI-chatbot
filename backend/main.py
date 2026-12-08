@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Project Documentation SLM Chatbot", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="BizBot", version="1.0.0", lifespan=lifespan)
 
 # Allow browser to talk to this API
 app.add_middleware(
@@ -93,10 +93,17 @@ async def upload_document(
     - Replaces old documents by default unless keep_existing=true.
     - Returns chunk count and list of indexed documents on success.
     """
-    # Validate file type
-    allowed_types = [".pdf", ".txt"]
-    file_ext = os.path.splitext(file.filename or "")[1].lower()
+    # Sanitize and validate filename / extension
+    raw_name = (file.filename or "").replace("\\", "/").split("/")[-1].strip()
+    file_ext = os.path.splitext(raw_name)[1].lower()
 
+    if not file_ext:
+        if file.content_type == "application/pdf":
+            file_ext = ".pdf"
+        elif file.content_type in ["text/plain", "text/markdown"]:
+            file_ext = ".txt"
+
+    allowed_types = [".pdf", ".txt"]
     if file_ext not in allowed_types:
         raise HTTPException(
             status_code=400,
@@ -113,7 +120,11 @@ async def upload_document(
         )
 
     # Sanitize filename and save
-    safe_name = os.path.basename(file.filename)
+    safe_name = raw_name if raw_name else f"document{file_ext}"
+    if not safe_name.lower().endswith(file_ext):
+        safe_name = f"{safe_name}{file_ext}"
+    safe_name = os.path.basename(safe_name)
+
     file_path = os.path.join(UPLOADS_PATH, safe_name)
     os.makedirs(UPLOADS_PATH, exist_ok=True)
     with open(file_path, "wb") as f:
